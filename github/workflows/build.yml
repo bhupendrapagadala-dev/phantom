@@ -1,0 +1,169 @@
+name: Build Phantom
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create project files
+        run: |
+          mkdir -p src/main/java/com/example/phantom
+          cat > settings.gradle.kts <<'END'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Phantom"
+          END
+          cat > build.gradle.kts <<'END'
+          plugins {
+              id("com.android.application") version "8.7.3"
+              id("org.jetbrains.kotlin.android") version "2.0.21"
+          }
+          android {
+              namespace = "com.example.phantom"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.example.phantom"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies { implementation("com.google.android.gms:play-services-location:21.3.0") }
+          END
+          cat > gradle.properties <<'END'
+          android.useAndroidX=true
+          END
+          cat > src/main/AndroidManifest.xml <<'END'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+            <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+            <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+            <application android:label="Phantom" android:theme="@android:style/Theme.DeviceDefault">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+                </intent-filter>
+              </activity>
+              <receiver android:name=".GeofenceReceiver" android:exported="false" />
+            </application>
+          </manifest>
+          END
+          cat > src/main/java/com/example/phantom/MainActivity.kt <<'END'
+          package com.example.phantom
+
+          import android.Manifest.permission.*
+          import android.annotation.SuppressLint
+          import android.app.PendingIntent
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.widget.Button
+          import android.widget.Toast
+          import android.app.Activity
+          import com.google.android.gms.location.*
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(Button(this).apply {
+                      text = "Set Phantom zone here"
+                      setOnClickListener { next() }
+                  })
+              }
+
+              private fun has(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+              // Each tap asks for the next missing permission, then creates the zone
+              private fun next() {
+                  when {
+                      !has(ACCESS_FINE_LOCATION) ->
+                          requestPermissions(arrayOf(ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION), 1)
+                      Build.VERSION.SDK_INT >= 29 && !has(ACCESS_BACKGROUND_LOCATION) -> {
+                          toast("Choose 'Allow all the time', then tap again")
+                          requestPermissions(arrayOf(ACCESS_BACKGROUND_LOCATION), 2)
+                      }
+                      Build.VERSION.SDK_INT >= 33 && !has(POST_NOTIFICATIONS) ->
+                          requestPermissions(arrayOf(POST_NOTIFICATIONS), 3)
+                      else -> addZone()
+                  }
+              }
+
+              @SuppressLint("MissingPermission")
+              private fun addZone() {
+                  LocationServices.getFusedLocationProviderClient(this)
+                      .getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+                      .addOnSuccessListener { loc ->
+                          if (loc == null) return@addOnSuccessListener toast("No location. Turn GPS on.")
+                          val zone = Geofence.Builder()
+                              .setRequestId("home")
+                              .setCircularRegion(loc.latitude, loc.longitude, 150f)
+                              .setExpirationDuration(Geofence.NEVER_EXPIRE)
+                              .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_EXIT)
+                              .build()
+                          val request = GeofencingRequest.Builder()
+                              .setInitialTrigger(GeofencingRequest.INITIAL_TRIGGER_ENTER)
+                              .addGeofence(zone)
+                              .build()
+                          val pending = PendingIntent.getBroadcast(
+                              this, 0, Intent(this, GeofenceReceiver::class.java),
+                              PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                          )
+                          LocationServices.getGeofencingClient(this).addGeofences(request, pending)
+                              .addOnSuccessListener { toast("Zone set (150 m)") }
+                              .addOnFailureListener { toast("Failed: ${it.message}") }
+                      }
+              }
+          }
+          END
+          cat > src/main/java/com/example/phantom/GeofenceReceiver.kt <<'END'
+          package com.example.phantom
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import com.google.android.gms.location.Geofence
+          import com.google.android.gms.location.GeofencingEvent
+
+          class GeofenceReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  val event = GeofencingEvent.fromIntent(intent) ?: return
+                  if (event.hasError()) return
+                  val inside = event.geofenceTransition == Geofence.GEOFENCE_TRANSITION_ENTER
+                  val manager = context.getSystemService(NotificationManager::class.java)
+                  manager.createNotificationChannel(
+                      NotificationChannel("zones", "Zones", NotificationManager.IMPORTANCE_HIGH)
+                  )
+                  manager.notify(1, Notification.Builder(context, "zones")
+                      .setSmallIcon(android.R.drawable.ic_dialog_map)
+                      .setContentTitle(if (inside) "Phantom on 👻" else "Phantom off")
+                      .setContentText(if (inside) "You entered your zone" else "You left your zone")
+                      .build())
+              }
+          }
+          END
+      - name: Build APK
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phantom-apk
+          path: build/outputs/apk/debug/*.apk
+
