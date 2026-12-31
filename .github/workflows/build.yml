@@ -165,7 +165,7 @@ jobs:
           button{width:100%;padding:14px;margin-top:10px;border-radius:99px;border:0;font:inherit}</style>
           <div id="map"></div>
           <div class="p">Radius: <b id="v"></b> m (tap map to move pin)
-          <input id="r" type="range" min="100" max="1000" step="10">
+          <input id="r" type="range" min="30" max="500" step="5">
           <button onclick="app.locate()">Use my location</button>
           <button onclick="app.save(c.getLatLng().lat,c.getLatLng().lng,+r.value)" style="background:#d71921;color:#fff">Save zone</button></div>
           <script>
