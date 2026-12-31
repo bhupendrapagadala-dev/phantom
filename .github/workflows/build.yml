@@ -1,4 +1,4 @@
-        name: Build Phantom
+name: Build Phantom
 on: [push, workflow_dispatch]
 jobs:
   apk:
