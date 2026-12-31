@@ -1,4 +1,4 @@
-name: Build Phantom
+        name: Build Phantom
 on: [push, workflow_dispatch]
 jobs:
   apk:
@@ -47,6 +47,7 @@ jobs:
           END
           cat > src/main/AndroidManifest.xml <<'END'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET" />
             <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
             <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
             <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
@@ -67,69 +68,118 @@ jobs:
 
           import android.Manifest.permission.*
           import android.annotation.SuppressLint
+          import android.app.Activity
           import android.app.PendingIntent
           import android.content.Intent
           import android.content.pm.PackageManager
           import android.os.Build
           import android.os.Bundle
-          import android.widget.Button
+          import android.webkit.JavascriptInterface
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
           import android.widget.Toast
-          import android.app.Activity
           import com.google.android.gms.location.*
 
           class MainActivity : Activity() {
+              private lateinit var web: WebView
+
+              @SuppressLint("SetJavaScriptEnabled")
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  setContentView(Button(this).apply {
-                      text = "Set Phantom zone here"
-                      setOnClickListener { next() }
-                  })
+                  web = WebView(this)
+                  web.settings.javaScriptEnabled = true
+                  web.settings.userAgentString = "PhantomStudentApp/1.0"
+                  web.webViewClient = WebViewClient()
+                  web.addJavascriptInterface(this, "app")
+                  setContentView(web)
+                  val p = getSharedPreferences("zone", MODE_PRIVATE)
+                  val start = "var LAT=" + p.getFloat("lat", 20.59f) + ",LNG=" + p.getFloat("lng", 78.96f) +
+                      ",R=" + p.getInt("r", 150) + ",ZOOM=" + (if (p.contains("lat")) 16 else 5) + ";"
+                  web.loadDataWithBaseURL("https://com.example.phantom/", PAGE.replace("//START", start), "text/html", "utf-8", null)
               }
 
               private fun has(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
               private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 
-              // Each tap asks for the next missing permission, then creates the zone
-              private fun next() {
+              private fun allowed(background: Boolean): Boolean {
                   when {
                       !has(ACCESS_FINE_LOCATION) ->
                           requestPermissions(arrayOf(ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION), 1)
-                      Build.VERSION.SDK_INT >= 29 && !has(ACCESS_BACKGROUND_LOCATION) -> {
+                      background && Build.VERSION.SDK_INT >= 29 && !has(ACCESS_BACKGROUND_LOCATION) -> {
                           toast("Choose 'Allow all the time', then tap again")
                           requestPermissions(arrayOf(ACCESS_BACKGROUND_LOCATION), 2)
                       }
-                      Build.VERSION.SDK_INT >= 33 && !has(POST_NOTIFICATIONS) ->
+                      background && Build.VERSION.SDK_INT >= 33 && !has(POST_NOTIFICATIONS) ->
                           requestPermissions(arrayOf(POST_NOTIFICATIONS), 3)
-                      else -> addZone()
+                      else -> return true
                   }
+                  return false
               }
 
               @SuppressLint("MissingPermission")
-              private fun addZone() {
-                  LocationServices.getFusedLocationProviderClient(this)
+              @JavascriptInterface
+              fun locate() = runOnUiThread {
+                  if (allowed(false)) LocationServices.getFusedLocationProviderClient(this)
                       .getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
-                      .addOnSuccessListener { loc ->
-                          if (loc == null) return@addOnSuccessListener toast("No location. Turn GPS on.")
-                          val zone = Geofence.Builder()
-                              .setRequestId("home")
-                              .setCircularRegion(loc.latitude, loc.longitude, 150f)
-                              .setExpirationDuration(Geofence.NEVER_EXPIRE)
-                              .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_EXIT)
-                              .build()
-                          val request = GeofencingRequest.Builder()
-                              .setInitialTrigger(GeofencingRequest.INITIAL_TRIGGER_ENTER)
-                              .addGeofence(zone)
-                              .build()
-                          val pending = PendingIntent.getBroadcast(
-                              this, 0, Intent(this, GeofenceReceiver::class.java),
-                              PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-                          )
-                          LocationServices.getGeofencingClient(this).addGeofences(request, pending)
-                              .addOnSuccessListener { toast("Zone set (150 m)") }
-                              .addOnFailureListener { toast("Failed: ${it.message}") }
+                      .addOnSuccessListener { l ->
+                          if (l == null) toast("No location. Turn GPS on.")
+                          else web.evaluateJavascript("go(" + l.latitude + "," + l.longitude + ")", null)
                       }
               }
+
+              @SuppressLint("MissingPermission")
+              @JavascriptInterface
+              fun save(lat: Double, lng: Double, r: Int) = runOnUiThread {
+                  if (allowed(true)) {
+                      val zone = Geofence.Builder()
+                          .setRequestId("home")
+                          .setCircularRegion(lat, lng, r.toFloat())
+                          .setExpirationDuration(Geofence.NEVER_EXPIRE)
+                          .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_EXIT)
+                          .build()
+                      val request = GeofencingRequest.Builder()
+                          .setInitialTrigger(GeofencingRequest.INITIAL_TRIGGER_ENTER)
+                          .addGeofence(zone)
+                          .build()
+                      val pending = PendingIntent.getBroadcast(
+                          this, 0, Intent(this, GeofenceReceiver::class.java),
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                      )
+                      LocationServices.getGeofencingClient(this).addGeofences(request, pending)
+                          .addOnSuccessListener {
+                              getSharedPreferences("zone", MODE_PRIVATE).edit()
+                                  .putFloat("lat", lat.toFloat()).putFloat("lng", lng.toFloat()).putInt("r", r).apply()
+                              toast("Zone set: " + r + " m")
+                          }
+                          .addOnFailureListener { toast("Failed: " + it.message) }
+                  }
+              }
           }
+
+          private const val PAGE = """<!doctype html>
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+          <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+          <style>body{margin:0;background:#000;color:#fff;font:16px monospace}#map{height:65vh}
+          div.p{padding:12px}input{width:100%;accent-color:#d71921}
+          button{width:100%;padding:14px;margin-top:10px;border-radius:99px;border:0;font:inherit}</style>
+          <div id="map"></div>
+          <div class="p">Radius: <b id="v"></b> m (tap map to move pin)
+          <input id="r" type="range" min="100" max="1000" step="10">
+          <button onclick="app.locate()">Use my location</button>
+          <button onclick="app.save(c.getLatLng().lat,c.getLatLng().lng,+r.value)" style="background:#d71921;color:#fff">Save zone</button></div>
+          <script>
+          //START
+          var m=L.map('map',{attributionControl:false}).setView([LAT,LNG],ZOOM);
+          L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(m);
+          L.control.attribution({prefix:false}).addAttribution('© OpenStreetMap contributors').addTo(m);
+          var c=L.circle([LAT,LNG],{radius:R,color:'#d71921'}).addTo(m);
+          var r=document.getElementById('r'),v=document.getElementById('v');
+          r.value=R;v.textContent=R;
+          r.oninput=function(){c.setRadius(+r.value);v.textContent=r.value};
+          m.on('click',function(e){c.setLatLng(e.latlng)});
+          function go(a,b){c.setLatLng([a,b]);m.setView([a,b],16)}
+          </script>"""
           END
           cat > src/main/java/com/example/phantom/GeofenceReceiver.kt <<'END'
           package com.example.phantom
